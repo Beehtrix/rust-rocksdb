@@ -20,7 +20,7 @@ use std::{
     marker::PhantomData,
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicUsize, Arc, Mutex},
 };
 
 use crate::CStrLike;
@@ -490,6 +490,7 @@ impl<T: ThreadMode> TransactionDB<T> {
                 )
             },
             _marker: PhantomData,
+            iterators: AtomicUsize::new(0),
         }
     }
 
@@ -505,6 +506,7 @@ impl<T: ThreadMode> TransactionDB<T> {
             .map(|inner| Transaction {
                 inner,
                 _marker: PhantomData,
+                iterators: AtomicUsize::new(0),
             })
             .collect()
     }

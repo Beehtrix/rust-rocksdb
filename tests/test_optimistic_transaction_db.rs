@@ -465,6 +465,8 @@ fn transaction_iterator() {
         tmp_vec.reverse();
 
         let old_iter = txn.iterator(IteratorMode::Start);
+        assert_eq!(old_iter.map(Result::unwrap).collect::<Vec<_>>(), expected);
+
         txn.put(&*k4, &*v4).unwrap();
         let expected2 = vec![
             (k1, v1),
@@ -472,7 +474,6 @@ fn transaction_iterator() {
             (k3.clone(), v3.clone()),
             (k4.clone(), v4.clone()),
         ];
-        assert_eq!(old_iter.map(Result::unwrap).collect::<Vec<_>>(), expected);
 
         let iter = txn.iterator(IteratorMode::Start);
         assert_eq!(iter.map(Result::unwrap).collect::<Vec<_>>(), expected2);
@@ -607,5 +608,27 @@ fn delete_range_test() {
         assert_eq!(db.get_cf(&cf1, b"k5").unwrap().unwrap(), b"v5");
         assert!(db.get_cf(&cf1, b"k2").unwrap().is_none());
         assert!(db.get_cf(&cf1, b"k3").unwrap().is_none());
+    }
+}
+
+#[test]
+fn optimistic_transaction_rejects_changes_while_iterator_is_alive() {
+    let path = DBPath::new("_rust_rocksdb_optimistic_transaction_db_iterator_conflict");
+    {
+        let db: OptimisticTransactionDB = OptimisticTransactionDB::open_default(&path).unwrap();
+        let txn = db.transaction();
+        txn.put(b"key", b"value").unwrap();
+
+        let mut iter = txn.raw_iterator();
+        iter.seek_to_first();
+        assert_eq!(iter.key(), Some(&b"key"[..]));
+
+        let err = txn.put(b"other", b"v").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        assert!(txn.rollback().is_err());
+
+        drop(iter);
+        txn.put(b"other", b"v").unwrap();
+        txn.commit().unwrap();
     }
 }

@@ -13,7 +13,11 @@
 // limitations under the License.
 //
 
-use std::{marker::PhantomData, ptr};
+use std::{
+    marker::PhantomData,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{
     db::{convert_values, DBAccess},
@@ -28,9 +32,15 @@ use libc::{c_char, c_void, size_t};
 ///
 /// [`TransactionDB`]: crate::TransactionDB
 /// [`OptimisticTransactionDB`]: crate::OptimisticTransactionDB
+///
+/// While an iterator borrowed from the transaction is alive, methods that
+/// change or discard its write batch return an
+/// [`InvalidArgument`](crate::ErrorKind::InvalidArgument) error instead of
+/// invalidating the iterator.
 pub struct Transaction<'db, DB> {
     pub(crate) inner: *mut ffi::rocksdb_transaction_t,
     pub(crate) _marker: PhantomData<&'db DB>,
+    pub(crate) iterators: AtomicUsize,
 }
 
 unsafe impl<DB> Send for Transaction<'_, DB> {}
@@ -54,6 +64,14 @@ impl<DB> DBAccess for Transaction<'_, DB> {
         readopts: &ReadOptions,
     ) -> *mut ffi::rocksdb_iterator_t {
         ffi::rocksdb_transaction_create_iterator_cf(self.inner, readopts.inner, cf_handle)
+    }
+
+    fn acquire_iterator(&self) {
+        self.iterators.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn release_iterator(&self) {
+        self.iterators.fetch_sub(1, Ordering::Relaxed);
     }
 
     fn get_opt<K: AsRef<[u8]>>(
@@ -117,6 +135,19 @@ impl<DB> DBAccess for Transaction<'_, DB> {
 }
 
 impl<DB> Transaction<'_, DB> {
+    /// Returns an error while an iterator borrowed from this transaction is
+    /// alive, because changing or discarding the write batch would invalidate
+    /// that iterator.
+    fn ensure_no_live_iterators(&self) -> Result<(), Error> {
+        if self.iterators.load(Ordering::Relaxed) != 0 {
+            return Err(Error::new(
+                "Invalid argument: transaction cannot be changed or rolled back while an iterator borrowed from it is alive"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Write all batched keys to the DB atomically.
     ///
     /// May return any error that could be returned by `DB::write`.
@@ -173,6 +204,7 @@ impl<DB> Transaction<'_, DB> {
     }
 
     pub fn prepare(&self) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         unsafe {
             ffi_try!(ffi::rocksdb_transaction_prepare(self.inner));
         }
@@ -189,6 +221,7 @@ impl<DB> Transaction<'_, DB> {
 
     /// Discard all batched writes in this transaction.
     pub fn rollback(&self) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         unsafe {
             ffi_try!(ffi::rocksdb_transaction_rollback(self.inner));
             Ok(())
@@ -212,6 +245,7 @@ impl<DB> Transaction<'_, DB> {
     ///
     /// [`set_savepoint`]: Self::set_savepoint
     pub fn rollback_to_savepoint(&self) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         unsafe {
             ffi_try!(ffi::rocksdb_transaction_rollback_to_savepoint(self.inner));
             Ok(())
@@ -595,6 +629,7 @@ impl<DB> Transaction<'_, DB> {
     ///
     /// [`put_cf`]: Self::put_cf
     pub fn put<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, key: K, value: V) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         let key = key.as_ref();
         let value = value.as_ref();
         unsafe {
@@ -630,6 +665,7 @@ impl<DB> Transaction<'_, DB> {
         key: K,
         value: V,
     ) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         let key = key.as_ref();
         let value = value.as_ref();
         unsafe {
@@ -651,6 +687,7 @@ impl<DB> Transaction<'_, DB> {
     ///
     /// [`merge_cf`]: Self::merge_cf
     pub fn merge<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, key: K, value: V) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         let key = key.as_ref();
         let value = value.as_ref();
         unsafe {
@@ -686,6 +723,7 @@ impl<DB> Transaction<'_, DB> {
         key: K,
         value: V,
     ) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         let key = key.as_ref();
         let value = value.as_ref();
         unsafe {
@@ -707,6 +745,7 @@ impl<DB> Transaction<'_, DB> {
     ///
     /// [`delete_cf`]: Self::delete_cf
     pub fn delete<K: AsRef<[u8]>>(&self, key: K) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         let key = key.as_ref();
         unsafe {
             ffi_try!(ffi::rocksdb_transaction_delete(
@@ -737,6 +776,7 @@ impl<DB> Transaction<'_, DB> {
         cf: &impl AsColumnFamilyRef,
         key: K,
     ) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         let key = key.as_ref();
         unsafe {
             ffi_try!(ffi::rocksdb_transaction_delete_cf(
@@ -882,6 +922,7 @@ impl<DB> Transaction<'_, DB> {
         &self,
         writebatch: &WriteBatchWithTransaction<true>,
     ) -> Result<(), Error> {
+        self.ensure_no_live_iterators()?;
         unsafe {
             ffi_try!(ffi::rocksdb_transaction_rebuild_from_writebatch(
                 self.inner,

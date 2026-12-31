@@ -489,6 +489,8 @@ fn transaction_iterator() {
         tmp_vec.reverse();
 
         let old_iter = txn.iterator(IteratorMode::Start);
+        assert_eq!(old_iter.map(Result::unwrap).collect::<Vec<_>>(), expected);
+
         txn.put(&*k4, &*v4).unwrap();
         let expected2 = vec![
             (k1, v1),
@@ -496,7 +498,6 @@ fn transaction_iterator() {
             (k3.clone(), v3.clone()),
             (k4.clone(), v4.clone()),
         ];
-        assert_eq!(old_iter.map(Result::unwrap).collect::<Vec<_>>(), expected);
 
         let iter = txn.iterator(IteratorMode::Start);
         assert_eq!(iter.map(Result::unwrap).collect::<Vec<_>>(), expected2);
@@ -844,5 +845,85 @@ fn transaction_db_flush_cfs_opt() {
 
         assert_eq!(db.get_cf(&cf1, b"k1").unwrap().unwrap().as_slice(), b"v1");
         assert_eq!(db.get_cf(&cf2, b"k2").unwrap().unwrap().as_slice(), b"v2");
+    }
+}
+
+#[test]
+fn transaction_rejects_changes_while_iterator_is_alive() {
+    let path = DBPath::new("_rust_rocksdb_transaction_db_iterator_conflict");
+    {
+        let db: TransactionDB = TransactionDB::open_default(&path).unwrap();
+        let txn = db.transaction();
+        txn.put(b"key", b"value").unwrap();
+        txn.set_savepoint();
+
+        let mut iter = txn.raw_iterator();
+        iter.seek_to_first();
+        assert_eq!(iter.key(), Some(&b"key"[..]));
+
+        let batch = WriteBatchWithTransaction::<true>::default();
+        for result in [
+            txn.put(b"other", vec![0u8; 1 << 20]),
+            txn.merge(b"key", b"merged"),
+            txn.delete(b"key"),
+            txn.rollback(),
+            txn.rollback_to_savepoint(),
+            txn.rebuild_from_writebatch(&batch),
+            txn.prepare(),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+            assert!(
+                err.to_string().contains("iterator"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // The rejected calls left the iterator and the batch usable.
+        assert_eq!(iter.key(), Some(&b"key"[..]));
+        iter.next();
+        assert!(!iter.valid());
+
+        drop(iter);
+        txn.put(b"other", b"v2").unwrap();
+        assert_eq!(txn.get(b"other").unwrap().unwrap(), b"v2");
+        txn.rollback().unwrap();
+        assert!(txn.get(b"other").unwrap().is_none());
+        txn.commit().unwrap();
+    }
+}
+
+#[test]
+fn transaction_rejects_changes_while_snapshot_iterator_is_alive() {
+    let path = DBPath::new("_rust_rocksdb_transaction_db_snapshot_iterator_conflict");
+    {
+        let db: TransactionDB = TransactionDB::open_default(&path).unwrap();
+        let txn = db.transaction();
+        txn.put(b"key", b"value").unwrap();
+
+        let snapshot = txn.snapshot();
+        let mut iter = snapshot.raw_iterator();
+        iter.seek_to_first();
+        assert_eq!(iter.value(), Some(&b"value"[..]));
+
+        assert_eq!(
+            txn.put(b"other", b"v").unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            txn.rollback().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        drop(iter);
+
+        // A snapshot alone does not block writes in the transaction.
+        txn.put(b"other", b"v").unwrap();
+        assert_eq!(snapshot.get(b"other").unwrap().unwrap(), b"v");
+        drop(snapshot);
+
+        let iter = txn.iterator(IteratorMode::Start);
+        assert_eq!(iter.map(Result::unwrap).count(), 2);
+        txn.delete(b"key").unwrap();
+        txn.commit().unwrap();
     }
 }

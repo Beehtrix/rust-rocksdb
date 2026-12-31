@@ -164,6 +164,16 @@ pub trait DBAccess {
         readopts: &ReadOptions,
     ) -> *mut ffi::rocksdb_iterator_t;
 
+    /// Called when an iterator over this handle is created.
+    ///
+    /// Handles whose iterators are invalidated by other methods, such as a
+    /// transaction whose write batch is changed, override this and
+    /// [`release_iterator`](Self::release_iterator) to track live iterators.
+    fn acquire_iterator(&self) {}
+
+    /// Called when an iterator over this handle is dropped.
+    fn release_iterator(&self) {}
+
     fn get_opt<K: AsRef<[u8]>>(
         &self,
         key: K,

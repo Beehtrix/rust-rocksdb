@@ -17,7 +17,7 @@ use crate::{
     ffi, Error, ReadOptions, WriteBatch,
 };
 use libc::{c_char, c_uchar, size_t};
-use std::{marker::PhantomData, slice};
+use std::slice;
 
 /// A type alias to keep compatibility. See [`DBRawIteratorWithThreadMode`] for details
 pub type DBRawIterator<'a> = DBRawIteratorWithThreadMode<'a, DB>;
@@ -86,13 +86,14 @@ pub struct DBRawIteratorWithThreadMode<'a, D: DBAccess> {
     /// point to vectors we own.  See issue #660.
     _readopts: ReadOptions<'a>,
 
-    db: PhantomData<&'a D>,
+    db: &'a D,
 }
 
 impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
-    pub(crate) fn new(db: &D, readopts: ReadOptions<'a>) -> Self {
+    pub(crate) fn new(db: &'a D, readopts: ReadOptions<'a>) -> Self {
+        db.acquire_iterator();
         let inner = unsafe { db.create_iterator(&readopts) };
-        Self::from_inner(inner, readopts)
+        Self::from_inner(inner, readopts, db)
     }
 
     pub(crate) fn new_cf(
@@ -100,11 +101,16 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
         cf_handle: *mut ffi::rocksdb_column_family_handle_t,
         readopts: ReadOptions<'a>,
     ) -> Self {
+        db.acquire_iterator();
         let inner = unsafe { db.create_iterator_cf(cf_handle, &readopts) };
-        Self::from_inner(inner, readopts)
+        Self::from_inner(inner, readopts, db)
     }
 
-    fn from_inner(inner: *mut ffi::rocksdb_iterator_t, readopts: ReadOptions<'a>) -> Self {
+    fn from_inner(
+        inner: *mut ffi::rocksdb_iterator_t,
+        readopts: ReadOptions<'a>,
+        db: &'a D,
+    ) -> Self {
         // This unwrap will never fail since rocksdb_create_iterator and
         // rocksdb_create_iterator_cf functions always return non-null. They
         // use new and dereference the result so any nulls would end up with SIGSEGV
@@ -113,7 +119,7 @@ impl<'a, D: DBAccess> DBRawIteratorWithThreadMode<'a, D> {
         Self {
             inner,
             _readopts: readopts,
-            db: PhantomData,
+            db,
         }
     }
 
@@ -417,6 +423,7 @@ impl<D: DBAccess> Drop for DBRawIteratorWithThreadMode<'_, D> {
         unsafe {
             ffi::rocksdb_iter_destroy(self.inner.as_ptr());
         }
+        self.db.release_iterator();
     }
 }
 
@@ -489,7 +496,7 @@ pub enum IteratorMode<'a> {
 }
 
 impl<'a, D: DBAccess> DBIteratorWithThreadMode<'a, D> {
-    pub(crate) fn new(db: &D, readopts: ReadOptions<'a>, mode: IteratorMode) -> Self {
+    pub(crate) fn new(db: &'a D, readopts: ReadOptions<'a>, mode: IteratorMode) -> Self {
         Self::from_raw(DBRawIteratorWithThreadMode::new(db, readopts), mode)
     }
 

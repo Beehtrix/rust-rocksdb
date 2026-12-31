@@ -13,7 +13,10 @@
 // limitations under the License.
 //
 
-use std::{collections::BTreeMap, ffi::CString, fs, iter, marker::PhantomData, path::Path, ptr};
+use std::{
+    collections::BTreeMap, ffi::CString, fs, iter, marker::PhantomData, path::Path, ptr,
+    sync::atomic::AtomicUsize,
+};
 
 use libc::{c_char, c_int, size_t};
 
@@ -275,6 +278,7 @@ impl<T: ThreadMode> OptimisticTransactionDB<T> {
                 )
             },
             _marker: PhantomData,
+            iterators: AtomicUsize::new(0),
         }
     }
 
